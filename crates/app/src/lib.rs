@@ -60,6 +60,7 @@ use arke_ui::{
 mod api;
 mod api_host;
 mod app_windows;
+mod archive_local;
 mod archive_password;
 mod assets;
 mod bench;
@@ -560,17 +561,24 @@ fn app_main(mut args: Args) {
         follow_language_setting(&store, cx);
         follow_update_route(&store, cx);
         let remotes = remote_shell::start(&store, cx);
-        let services = Services {
-            fs: Arc::new(arke_remote::RoutingFs::new(
+        let system_shell: Arc<dyn crate::shell::Shell> = Arc::new(SystemShell);
+        let shell: Arc<dyn crate::shell::Shell> = Arc::new(remote_shell::RemoteShell::new(
+            Arc::clone(&system_shell),
+            Arc::clone(&remotes),
+        ));
+        // Archives open as read-only folders (arke#515): `ArchiveFs` answers for `archive://…`
+        // paths and hands the rest to the routing file system.
+        let archive_times = Arc::clone(&system_shell);
+        let archive_ansi = Arc::clone(&system_shell);
+        let fs: Arc<dyn arke_core::fs::Fs> = Arc::new(arke_core::archive_vfs::ArchiveFs::new(
+            Arc::new(arke_remote::RoutingFs::new(
                 Arc::new(RealFs),
                 Arc::clone(&remotes),
             )),
-            shell: Arc::new(remote_shell::RemoteShell::new(
-                Arc::new(SystemShell),
-                Arc::clone(&remotes),
-            )),
-            remotes,
-        };
+            Box::new(move |t| crate::shell::Shell::local_parts(&*archive_times, t)),
+            Box::new(move |bytes| crate::shell::Shell::decode_ansi(&*archive_ansi, bytes)),
+        ));
+        let services = Services { fs, shell, remotes };
         // The integration API (`api.rs`): `WM_COPYDATA` to any window, and the resident pipe.
         let api_queue = start_api(cx, &services);
         if bench.is_none() {

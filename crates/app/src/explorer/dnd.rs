@@ -456,6 +456,11 @@ impl DragPreview {
             ..Self::new(dragged, cx)
         };
         let paths = dragged.paths(cx);
+        // Items inside an archive aren't real files yet: the card shows while dragging, but
+        // nothing is handed to Windows to drop elsewhere (copying extracts them first).
+        if paths.iter().any(|p| arke_core::archive_vfs::is_archive(p)) {
+            return preview;
+        }
         // An Esc from before this drag doesn't count (`render_drag_out`).
         if let Some(source) = dragged.source.upgrade() {
             source.read(cx).services.shell.escape_pressed();
@@ -1000,7 +1005,15 @@ pub(crate) fn dest_kind(path: &Path) -> DestKind {
 /// Whether dropping `sources` into `dest` would do anything: not into the folder they are all in
 /// already, nor into one of them or a folder inside one.
 pub(crate) fn useful_drop(sources: &[PathBuf], dest: &Path) -> bool {
-    !sources.is_empty() && !already_in(sources, dest) && !into_itself(sources, dest)
+    // Archives are browsed read-only: nothing goes into one, and an item inside one isn't a file
+    // on disk to copy or move out (copy it instead, which extracts it).
+    !sources.is_empty()
+        && !already_in(sources, dest)
+        && !into_itself(sources, dest)
+        && !arke_core::archive_vfs::is_archive(dest)
+        && !sources
+            .iter()
+            .any(|p| arke_core::archive_vfs::is_archive(p))
 }
 
 /// Whether `sources` are all in `dest` already: a move there does nothing, but a copy or

@@ -308,6 +308,23 @@ pub(super) fn list(
     }
 }
 
+/// Reads one entry through tar.exe's pax stream.
+pub(super) fn read_entry(
+    tar: &Path,
+    _kind: ArchiveKind,
+    archive: &Path,
+    entry: &str,
+    max: u64,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<Vec<u8>, ArchiveError> {
+    let mut decoder = Decoder::spawn(tar, archive)?;
+    let mut stdout = Marked::new(&mut decoder.stdout);
+    let found = super::read_entry_tar(&mut stdout, entry, max, decode_legacy);
+    // The decoder is dropped here and tar.exe ends with it; whatever was found (or why it
+    // wasn't) is already known from the stream itself.
+    found
+}
+
 /// Extracts through tar.exe; progress is how far tar.exe has read the archive.
 ///
 /// For RAR, a stream that breaks or brings a damaged file (some RAR5 archives make tar.exe warn

@@ -36,6 +36,30 @@ pub(super) fn list(
     })
 }
 
+/// Reads one entry of an archive with Windows' libarchive.
+pub(super) fn read_entry(
+    kind: ArchiveKind,
+    path: &Path,
+    entry: &str,
+    max: u64,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<Vec<u8>, ArchiveError> {
+    #[cfg(windows)]
+    {
+        if let Some(api) = super::libarchive::api() {
+            return super::libarchive::read_entry(api, kind, path, entry, max, decode_legacy);
+        }
+        if let Some(tar) = super::bsdtar::tar_exe() {
+            return super::bsdtar::read_entry(&tar, kind, path, entry, max, decode_legacy);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (path, entry, max, decode_legacy);
+    Err(ArchiveError::SystemReaderMissing {
+        format: kind.label(),
+    })
+}
+
 /// Extracts an archive with Windows' libarchive.
 pub(super) fn extract(
     kind: ArchiveKind,

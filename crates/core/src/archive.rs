@@ -931,7 +931,7 @@ fn write_zip(
     Ok(())
 }
 
-/// One item in an archive (for previews).
+/// One item in an archive (for previews and for browsing archives as folders).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveItem {
     /// Path in the archive (`/`-separated, no trailing `/` for folders).
@@ -940,6 +940,8 @@ pub struct ArchiveItem {
     pub size: u64,
     /// Folder entry.
     pub is_dir: bool,
+    /// Last modification time the archive keeps for the entry, when it does.
+    pub modified: Option<std::time::SystemTime>,
 }
 
 /// Archive contents listing.
@@ -1000,6 +1002,7 @@ impl ArchiveListing {
                         path: parent.to_owned(),
                         size: 0,
                         is_dir: true,
+                        modified: None,
                     });
                 }
                 end += 1;
@@ -1050,12 +1053,26 @@ fn display_name(raw: &[u8], decode_legacy: &dyn Fn(&[u8]) -> String) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_owned()
 }
 
-/// Lists an archive file of any kind without extracting it; see [`list`].
+/// Lists an archive file of any kind without extracting it; see [`list`]. Item dates are left
+/// unset; use [`list_path_with_times`] for those.
 pub fn list_path(
     kind: ArchiveKind,
     path: &Path,
     max: usize,
     decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<ArchiveListing, ArchiveError> {
+    list_path_with_times(kind, path, max, decode_legacy, &|_| None)
+}
+
+/// [`list_path`], also filling each item's [`ArchiveItem::modified`] where the format keeps a
+/// date. A zip stores its dates as the writer's local wall clock, turned into a moment with
+/// `local_time` (like [`ExtractOptions::local_time`]).
+pub fn list_path_with_times(
+    kind: ArchiveKind,
+    path: &Path,
+    max: usize,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+    local_time: &(dyn Fn(std::time::SystemTime) -> Option<[u16; 6]> + Sync),
 ) -> Result<ArchiveListing, ArchiveError> {
     crate::fs::debug_assert_not_ui_thread("list_path", path);
     if kind.needs_path() {
@@ -1072,17 +1089,28 @@ pub fn list_path(
     } else {
         Source::Plain(file)
     };
-    list(kind, BufReader::new(source), max, decode_legacy)
+    list_with_times(kind, BufReader::new(source), max, decode_legacy, local_time)
 }
 
 /// Lists archive contents without extracting. zip and 7z read only their directory; tar
 /// stops at item `max`. Kinds that [need a path](ArchiveKind::needs_path) fail with
-/// [`ArchiveError::NeedsFile`]; use [`list_path`] for those.
+/// [`ArchiveError::NeedsFile`]; use [`list_path`] for those. Item dates are left unset.
 pub fn list(
     kind: ArchiveKind,
     reader: impl Read + io::Seek + 'static,
     max: usize,
     decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<ArchiveListing, ArchiveError> {
+    list_with_times(kind, reader, max, decode_legacy, &|_| None)
+}
+
+/// [`list`], also filling each item's modification time (see [`list_path_with_times`]).
+pub fn list_with_times(
+    kind: ArchiveKind,
+    reader: impl Read + io::Seek + 'static,
+    max: usize,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+    local_time: &(dyn Fn(std::time::SystemTime) -> Option<[u16; 6]> + Sync),
 ) -> Result<ArchiveListing, ArchiveError> {
     let name = |raw: &[u8]| display_name(raw, decode_legacy);
     let mut listing = ArchiveListing::default();
@@ -1099,6 +1127,7 @@ pub fn list(
                     path: name(entry.name_raw()),
                     size: entry.size(),
                     is_dir: entry.is_dir(),
+                    modified: dates::of_zip(&entry, local_time),
                 };
                 push(&mut listing, item);
             }
@@ -1139,14 +1168,233 @@ fn list_tar(
         }
         let entry = entry.map_err(|source| ArchiveError::CorruptTar { source })?;
         let is_dir = entry.header().entry_type() == tar::EntryType::Directory;
+        let modified = entry
+            .header()
+            .mtime()
+            .ok()
+            .and_then(|secs| i64::try_from(secs).ok())
+            .and_then(|secs| dates::from_unix(secs, 0));
         let item = ArchiveItem {
             path: display_name(&entry.path_bytes(), decode_legacy),
             size: entry.header().size().unwrap_or(0),
             is_dir,
+            modified,
         };
         listing.push(item, max);
     }
     Ok(listing)
+}
+
+/// The entry's name as the archive browser shows it: `/`-separated, without empty or `.`
+/// segments; `None` for a name that would leave the archive.
+pub(crate) fn entry_name(raw: &[u8], decode_legacy: &dyn Fn(&[u8]) -> String) -> Option<String> {
+    let name = display_name(raw, decode_legacy);
+    crate::archive_vfs::clean_listing_path(&name)
+}
+
+/// The entry named `entry` isn't in the archive (or isn't a file).
+fn entry_missing(entry: &str) -> ArchiveError {
+    ArchiveError::Read {
+        path: PathBuf::from(entry),
+        source: io::Error::new(io::ErrorKind::NotFound, "no such entry in the archive"),
+    }
+}
+
+/// The entry named `entry` is a folder, not a file.
+fn entry_is_dir(entry: &str) -> ArchiveError {
+    ArchiveError::Read {
+        path: PathBuf::from(entry),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "the entry is a folder"),
+    }
+}
+
+fn open_archive(path: &Path) -> Result<File, ArchiveError> {
+    File::open(path).map_err(|source| ArchiveError::Open {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Reads one entry of an archive into memory, without extracting anything else: at most `max`
+/// bytes of it (less when the entry is smaller). `entry` is the name as the listing gives it
+/// (`/`-separated). An encrypted entry needs `password`.
+pub fn read_entry(
+    kind: ArchiveKind,
+    archive: &Path,
+    entry: &str,
+    password: Option<&str>,
+    max: u64,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<Vec<u8>, ArchiveError> {
+    crate::fs::debug_assert_not_ui_thread("read_entry", archive);
+    if kind.needs_path() {
+        return system::read_entry(kind, archive, entry, max, decode_legacy);
+    }
+    match kind {
+        ArchiveKind::Zip => read_entry_zip(archive, entry, password, max, decode_legacy),
+        ArchiveKind::Tar => read_entry_tar(open_archive(archive)?, entry, max, decode_legacy),
+        ArchiveKind::TarGz => read_entry_tar(
+            flate2::read::GzDecoder::new(open_archive(archive)?),
+            entry,
+            max,
+            decode_legacy,
+        ),
+        ArchiveKind::SevenZip => sevenz::read_entry(archive, entry, password, max, decode_legacy),
+        ArchiveKind::TarXz | ArchiveKind::TarBz2 | ArchiveKind::TarZst | ArchiveKind::Rar => {
+            system::read_entry(kind, archive, entry, max, decode_legacy)
+        }
+    }
+}
+
+/// Reads one entry of a tar stream (the tar crate skips entries before it as it goes).
+pub(super) fn read_entry_tar(
+    reader: impl Read,
+    entry: &str,
+    max: u64,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<Vec<u8>, ArchiveError> {
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive
+        .entries()
+        .map_err(|source| ArchiveError::NotTar { source })?;
+    for item in entries {
+        let item = item.map_err(|source| ArchiveError::CorruptTar { source })?;
+        if entry_name(&item.path_bytes(), decode_legacy).as_deref() != Some(entry) {
+            continue;
+        }
+        let mut out = Vec::new();
+        item.take(max)
+            .read_to_end(&mut out)
+            .map_err(|source| ArchiveError::Read {
+                path: PathBuf::from(entry),
+                source,
+            })?;
+        return Ok(out);
+    }
+    Err(entry_missing(entry))
+}
+
+fn read_entry_zip(
+    archive: &Path,
+    entry: &str,
+    password: Option<&str>,
+    max: u64,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<Vec<u8>, ArchiveError> {
+    let file = open_archive(archive)?;
+    let source = Source::open(file, archive, ArchiveKind::Zip)?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(source))
+        .map_err(|source| ArchiveError::NotZip { source })?;
+    let mut found = None;
+    for i in 0..zip.len() {
+        let (name, is_dir, encrypted, method) = {
+            let e = zip
+                .by_index_raw(i)
+                .map_err(|source| ArchiveError::CorruptZip { source })?;
+            #[expect(
+                deprecated,
+                reason = "the number names the methods the crate has no constant for"
+            )]
+            let method = e.compression().to_u16();
+            (
+                entry_name(e.name_raw(), decode_legacy),
+                e.is_dir(),
+                e.encrypted() && !e.is_dir(),
+                method,
+            )
+        };
+        if name.as_deref() == Some(entry) {
+            found = Some((i, is_dir, encrypted, method));
+            break;
+        }
+    }
+    let Some((i, is_dir, encrypted, method)) = found else {
+        return Err(entry_missing(entry));
+    };
+    if is_dir {
+        return Err(entry_is_dir(entry));
+    }
+    let zstd = method == zstd::ZIP_ZSTD && !encrypted;
+    let mut reader = match password.filter(|_| encrypted) {
+        Some(password) => zip.by_index_decrypt(i, password.as_bytes()),
+        None if encrypted => return Err(ArchiveError::Encrypted),
+        None if zstd => zip.by_index_raw(i),
+        None => zip.by_index(i),
+    }
+    .map_err(|source| zip_error(source, encrypted, method))?;
+    let mut out = Vec::new();
+    let read_error = |source| ArchiveError::Read {
+        path: PathBuf::from(entry),
+        source,
+    };
+    if zstd {
+        let (packed, crc) = (reader.compressed_size(), reader.crc32());
+        let file = zstd::ZstdEntry::new(&mut reader, packed, crc).map_err(read_error)?;
+        file.take(max).read_to_end(&mut out).map_err(read_error)?;
+    } else {
+        (&mut reader)
+            .take(max)
+            .read_to_end(&mut out)
+            .map_err(read_error)?;
+    }
+    Ok(out)
+}
+
+/// Most a single entry is read into memory for [`extract_entry`].
+const MAX_ENTRY_EXTRACT: u64 = 1 << 30;
+
+/// Extracts one entry of an archive into `dest_dir`, keeping its name; never overwrites (a
+/// file of that name already there is counted as skipped). An encrypted entry needs `password`.
+pub fn extract_entry(
+    kind: ArchiveKind,
+    archive: &Path,
+    entry: &str,
+    dest_dir: &Path,
+    password: Option<&str>,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<ExtractSummary, ArchiveError> {
+    crate::fs::debug_assert_not_ui_thread("extract_entry", archive);
+    let mut summary = ExtractSummary::default();
+    let leaf = entry.rsplit('/').next().unwrap_or(entry);
+    let Some(safe) = safe_relative_path(leaf.as_bytes(), decode_legacy) else {
+        summary.skipped_unsafe = 1;
+        return Ok(summary);
+    };
+    let listing = list_path_with_times(kind, archive, usize::MAX, decode_legacy, &|_| None)?;
+    let Some(item) = listing.items.iter().find(|item| {
+        !item.is_dir && crate::archive_vfs::clean_listing_path(&item.path).as_deref() == Some(entry)
+    }) else {
+        return Err(entry_missing(entry));
+    };
+    if item.size > MAX_ENTRY_EXTRACT {
+        return Err(ArchiveError::Read {
+            path: PathBuf::from(entry),
+            source: io::Error::new(io::ErrorKind::InvalidData, "the entry is too large"),
+        });
+    }
+    let target = dest_dir.join(&safe);
+    if target.exists() {
+        summary.skipped_existing = 1;
+        return Ok(summary);
+    }
+    let bytes = read_entry(kind, archive, entry, password, item.size, decode_legacy)?;
+    fs::create_dir_all(dest_dir).map_err(|source| ArchiveError::Create {
+        path: dest_dir.to_path_buf(),
+        source,
+    })?;
+    let write_error = |source| ArchiveError::Write {
+        path: target.clone(),
+        source,
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(write_error)?;
+    file.write_all(&bytes).map_err(write_error)?;
+    dates::set_file(&file, item.modified);
+    summary.files = 1;
+    Ok(summary)
 }
 
 /// Turns a name inside an archive into a safe relative path; `None` if unsafe.
@@ -2003,6 +2251,7 @@ mod tests {
                     path: path.into(),
                     size: u64::from(!is_dir),
                     is_dir,
+                    modified: None,
                 })
                 .collect(),
             dirs: items.iter().filter(|i| i.1).count(),
@@ -2096,12 +2345,14 @@ mod tests {
                 ArchiveItem {
                     path: "dir".into(),
                     size: 0,
-                    is_dir: true
+                    is_dir: true,
+                    modified: None,
                 },
                 ArchiveItem {
                     path: "dir/report.txt".into(),
                     size: 5,
-                    is_dir: false
+                    is_dir: false,
+                    modified: None,
                 },
             ]
         );
@@ -3097,5 +3348,142 @@ mod tests {
 "
         .repeat(2000);
         assert!(compresses_well(&text.as_bytes()[..SAMPLE_LEN]));
+    }
+
+    #[test]
+    fn lists_zip_with_modification_times() {
+        let sb = Sandbox::new("zip-list-times");
+        let zip = sb.0.join("a.zip");
+        write_zip(&zip, &[(b"dir/report.txt", b"hello")]);
+        let local = |_: std::time::SystemTime| Some([2024, 3, 4, 5, 6, 7]);
+        let listing = list_path_with_times(ArchiveKind::Zip, &zip, 10, &fake_big5, &local).unwrap();
+        let item = listing
+            .items
+            .iter()
+            .find(|i| i.path == "dir/report.txt")
+            .unwrap();
+        assert!(item.modified.is_some());
+        // Without a local clock the date is left unset rather than guessed.
+        let plain = list_path(ArchiveKind::Zip, &zip, 10, &fake_big5).unwrap();
+        assert!(plain.items.iter().all(|i| i.modified.is_none()));
+    }
+
+    #[test]
+    fn reads_one_entry_of_zip_without_extracting() {
+        let sb = Sandbox::new("zip-read-entry");
+        let zip = sb.0.join("a.zip");
+        write_zip(
+            &zip,
+            &[
+                (b"dir/", b""),
+                (b"dir/report.txt", b"hello"),
+                (b"b.bin", b"xyz"),
+            ],
+        );
+        let read = |entry: &str, max: u64| {
+            read_entry(ArchiveKind::Zip, &zip, entry, None, max, &fake_big5)
+        };
+        assert_eq!(read("dir/report.txt", 100).unwrap(), b"hello");
+        // At most `max` bytes come back.
+        assert_eq!(read("dir/report.txt", 2).unwrap(), b"he");
+        // A folder or an entry that isn't there is an error, not empty bytes.
+        assert!(read("dir", 100).is_err());
+        assert!(read("missing.txt", 100).is_err());
+        // Nothing was written next to the archive.
+        assert!(!sb.0.join("report.txt").exists());
+
+        // Extracting one entry keeps its name in the folder given.
+        let out = sb.0.join("out");
+        let summary = extract_entry(
+            ArchiveKind::Zip,
+            &zip,
+            "dir/report.txt",
+            &out,
+            None,
+            &fake_big5,
+        )
+        .unwrap();
+        assert_eq!(summary.files, 1);
+        assert_eq!(fs::read(out.join("report.txt")).unwrap(), b"hello");
+        assert!(!out.join("dir").exists());
+        // Never over an existing file.
+        fs::write(out.join("report.txt"), b"mine").unwrap();
+        let again = extract_entry(
+            ArchiveKind::Zip,
+            &zip,
+            "dir/report.txt",
+            &out,
+            None,
+            &fake_big5,
+        )
+        .unwrap();
+        assert_eq!((again.files, again.skipped_existing), (0, 1));
+        assert_eq!(fs::read(out.join("report.txt")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn reads_one_entry_of_tar_and_7z() {
+        let sb = Sandbox::new("tar-read-entry");
+        let tar_path = sb.0.join("a.tar");
+        {
+            let mut builder = tar::Builder::new(fs::File::create(&tar_path).unwrap());
+            let mut add = |path: &str, data: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_mtime(1_700_000_000);
+                header.set_cksum();
+                builder.append_data(&mut header, path, data).unwrap();
+            };
+            add("dir/report.txt", b"hello");
+            add("b.bin", b"xyz");
+            builder.finish().unwrap();
+        }
+        let read =
+            |entry: &str| read_entry(ArchiveKind::Tar, &tar_path, entry, None, 100, &fake_big5);
+        assert_eq!(read("dir/report.txt").unwrap(), b"hello");
+        assert_eq!(read("b.bin").unwrap(), b"xyz");
+        assert!(read("missing.txt").is_err());
+        let listing = list_path(ArchiveKind::Tar, &tar_path, 10, &fake_big5).unwrap();
+        assert!(listing.items.iter().any(|i| i.modified.is_some()));
+
+        let seven = sb.0.join("a.7z");
+        write_7z(
+            &seven,
+            vec![
+                (
+                    sevenz_rust2::ArchiveEntry::new_file("a.txt"),
+                    b"hello".to_vec(),
+                ),
+                (
+                    sevenz_rust2::ArchiveEntry::new_file("b.txt"),
+                    b"world".to_vec(),
+                ),
+            ],
+            0,
+        );
+        assert_eq!(
+            read_entry(
+                ArchiveKind::SevenZip,
+                &seven,
+                "b.txt",
+                None,
+                100,
+                &fake_big5
+            )
+            .unwrap(),
+            b"world"
+        );
+        assert!(
+            read_entry(
+                ArchiveKind::SevenZip,
+                &seven,
+                "missing.txt",
+                None,
+                100,
+                &fake_big5
+            )
+            .is_err()
+        );
     }
 }

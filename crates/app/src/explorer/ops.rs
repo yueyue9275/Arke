@@ -1698,10 +1698,35 @@ impl Explorer {
         self.put_on_clipboard(true, cx);
     }
 
+    /// Says in the notice line that the change was not made because archives are browsed
+    /// read-only (#515).
+    fn archive_read_only_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice.text = Some(t!("ops.archive_read_only").into_owned());
+        cx.notify();
+    }
+
     /// Puts the selected files on the clipboard, to be moved (`cut`) or copied.
     pub(super) fn put_on_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
         let targets = self.selected_targets();
         if targets.is_empty() {
+            return;
+        }
+        // Inside an archive (read-only): copying extracts the items to their cache folders first
+        // and puts those copies on the clipboard; cutting would change the archive, which is
+        // never done here.
+        if targets
+            .iter()
+            .any(|(path, _)| arke_core::archive_vfs::is_archive(path))
+        {
+            if cut {
+                self.archive_read_only_notice(cx);
+                return;
+            }
+            let parent = self
+                .current_path()
+                .map_or_else(PathBuf::default, PathBuf::from);
+            let names: HashSet<Arc<str>> = targets.iter().map(|(_, n)| Arc::clone(n)).collect();
+            self.copy_from_archive(targets, parent, names, cx);
             return;
         }
         // Marked against the folder shown (where the names come from), so items inside expanded
@@ -1823,6 +1848,10 @@ impl Explorer {
     /// Pastes the clipboard's files (or a picture or text, as a new file) into `dest`: the folder
     /// shown, or one of its folders from that folder's menu (#1087).
     pub(crate) fn paste_into(&mut self, dest: PathBuf, cx: &mut Context<Self>) {
+        if arke_core::archive_vfs::is_archive(&dest) {
+            self.archive_read_only_notice(cx);
+            return;
+        }
         if Self::paste_after_copying(&dest, cx) {
             return;
         }
@@ -2092,6 +2121,14 @@ impl Explorer {
             .into_iter()
             .map(|(p, _)| p)
             .collect();
+        if arke_core::archive_vfs::is_archive(&dest)
+            || sources
+                .iter()
+                .any(|p| arke_core::archive_vfs::is_archive(p))
+        {
+            self.archive_read_only_notice(cx);
+            return;
+        }
         if !sources.is_empty() && sources.iter().all(|p| p.parent() == Some(dest.as_path())) {
             self.notice.text = Some(t!("ops.same_folder").into_owned());
             cx.notify();
@@ -2260,6 +2297,13 @@ impl Explorer {
     fn delete(&mut self, recycle: bool, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_targets();
         if targets.is_empty() {
+            return;
+        }
+        if targets
+            .iter()
+            .any(|(path, _)| arke_core::archive_vfs::is_archive(path))
+        {
+            self.archive_read_only_notice(cx);
             return;
         }
         let (paths, names): (Vec<_>, Vec<_>) = targets.into_iter().unzip();
@@ -2444,6 +2488,10 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.on_archive() {
+            self.archive_read_only_notice(cx);
+            return;
+        }
         let Some(entry) = self
             .view()
             .and_then(|v| v.iter().find(|e| e.name == name).cloned())
@@ -2842,6 +2890,10 @@ impl Explorer {
         let Some(shown) = self.current_path().map(Path::to_path_buf) else {
             return;
         };
+        if arke_core::archive_vfs::is_archive(&shown) {
+            self.archive_read_only_notice(cx);
+            return;
+        }
         let listing = match row {
             None => self.model.as_ref(),
             Some(row) => self.tree_folder(row),
@@ -2886,6 +2938,10 @@ impl Explorer {
     pub(super) fn new_item_in(&mut self, kind: NewItem, dir: &Path, cx: &mut Context<Self>) {
         // A server's shares are only listed (see `changes_share_list`).
         if arke_core::net::bare_server(dir).is_some() {
+            return;
+        }
+        if arke_core::archive_vfs::is_archive(dir) {
+            self.archive_read_only_notice(cx);
             return;
         }
         let Some(shown) = self.current_path().map(Path::to_path_buf) else {
@@ -2990,6 +3046,10 @@ impl Explorer {
             .map(|(p, _)| p)
             .collect();
         if sources.is_empty() {
+            return;
+        }
+        if self.on_archive() {
+            self.archive_read_only_notice(cx);
             return;
         }
         let existing: HashSet<String> = model

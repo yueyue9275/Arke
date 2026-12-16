@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use gpui::{App, Context, Global, WeakEntity};
 use parking_lot::Mutex;
+use rust_i18n::t;
 
 use super::{AppEvent, Explorer, spawn_thread};
 use crate::shell::ClipboardFiles;
@@ -93,6 +94,73 @@ impl Explorer {
             .pastes
             .push((view, dest.to_path_buf()));
         true
+    }
+
+    /// Copies items inside an archive (browsed read-only) to the clipboard: each is extracted to
+    /// its cache folder first ([`archived_copy`]), and those copies are what gets pasted.
+    pub(super) fn copy_from_archive(
+        &self,
+        targets: Vec<(PathBuf, Arc<str>)>,
+        parent: PathBuf,
+        names: HashSet<Arc<str>>,
+        cx: &mut Context<Self>,
+    ) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let copy = NEXT.fetch_add(1, Ordering::Relaxed);
+        cx.default_global::<Copying>().running += 1;
+        let (done, finished) = flume::bounded(1);
+        let shell = Arc::clone(&self.services.shell);
+        let fs = Arc::clone(&self.services.fs);
+        let tx = self.events_tx.clone();
+        spawn_thread("clipboard-archive", move || {
+            let mut newest = NEWEST.lock();
+            if *newest > copy {
+                // Copied again since, and that is on the clipboard already.
+                let _ = done.send(true);
+                return;
+            }
+            *newest = copy;
+            let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+            let mut paths = Vec::with_capacity(targets.len());
+            for (path, _) in &targets {
+                let Some(ap) = arke_core::archive_vfs::ArchivePath::parse(path) else {
+                    let name = path.to_string_lossy();
+                    let _ = tx.send(AppEvent::Notice(Err(t!(
+                        "fail.read_only",
+                        name = name.as_ref()
+                    )
+                    .into_owned())));
+                    let _ = done.send(false);
+                    return;
+                };
+                match crate::archive_local::copy_out(fs.as_ref(), &decode, &ap) {
+                    Ok(file) => paths.push(file),
+                    Err(message) => {
+                        let _ = tx.send(AppEvent::Notice(Err(message)));
+                        let _ = done.send(false);
+                        return;
+                    }
+                }
+            }
+            let count = paths.len();
+            let result = shell.set_clipboard_files(&ClipboardFiles { paths, cut: false });
+            drop(newest);
+            let set = result.is_ok();
+            let _ = tx.send(AppEvent::ClipboardSet {
+                result,
+                cut: false,
+                count,
+                parent,
+                names,
+            });
+            let _ = done.send(set);
+        });
+        cx.spawn(async move |_, cx| {
+            let set = finished.recv_async().await.unwrap_or(false);
+            cx.update(|cx| copy_finished(set, cx));
+        })
+        .detach();
+        cx.notify();
     }
 }
 

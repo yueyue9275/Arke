@@ -22,6 +22,7 @@ use super::pane::PreviewPane;
 use super::{PdfPage, PdfView, PreviewBody};
 use crate::shell::Shell;
 use crate::theme;
+use arke_core::Fs;
 
 /// Pages rendered and kept on each side of the ones in view.
 const NEAR: u32 = 1;
@@ -150,9 +151,18 @@ pub(super) fn fills(have: (u32, u32), slot: (u32, u32)) -> bool {
         && (near(have.0, slot.0) || near(have.1, slot.1))
 }
 
-/// Renders one page on a background thread.
-fn render_page(shell: &dyn Shell, path: &Path, page: u32, target: (u32, u32)) -> Option<PdfPage> {
-    match shell.render_pdf(path, page, target) {
+/// Renders one page on a background thread, from the file itself or from a copy of an archive entry
+/// ([`crate::archive_local`]).
+fn render_page(
+    fs: &dyn Fs,
+    shell: &dyn Shell,
+    path: &Path,
+    page: u32,
+    target: (u32, u32),
+) -> Option<PdfPage> {
+    let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+    let file = crate::archive_local::preview_path(fs, &decode, path)?;
+    match shell.render_pdf(&file, page, target) {
         Ok(render) => {
             let (width, height, pages) = (render.image.width, render.image.height, render.pages);
             crate::media::to_render_image(render.image).map(|image| PdfPage {
@@ -257,6 +267,7 @@ impl PreviewPane {
         let scale = self.props.screen.1;
         let target = (device(width, scale), device(slot, scale));
         let generation = self.previewer.generation;
+        let fs = Arc::clone(&self.services.fs);
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
         let Some(preview) = self.preview.as_mut() else {
@@ -293,9 +304,14 @@ impl PreviewPane {
                 continue;
             }
             list.pending.push((page, target));
-            let (shell, tx, path) = (Arc::clone(&shell), tx.clone(), preview.path.clone());
+            let (shell, fs, tx, path) = (
+                Arc::clone(&shell),
+                Arc::clone(&fs),
+                tx.clone(),
+                preview.path.clone(),
+            );
             spawn_thread("pdf-pane-page", move || {
-                let render = render_page(shell.as_ref(), &path, page, target);
+                let render = render_page(fs.as_ref(), shell.as_ref(), &path, page, target);
                 let _ = tx.send(AppEvent::PanePdfPage(RenderedPage {
                     generation,
                     page,

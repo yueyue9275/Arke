@@ -1689,7 +1689,10 @@ impl Explorer {
     /// Whether `dir` is on a local disk, whatever the setting for network locations says: for
     /// what reads folders, not only files (the pictures on a folder's icon, #324).
     pub(super) fn media_is_local(&self, dir: &Path, cx: &mut Context<Self>) -> bool {
-        !arke_core::remote::is_remote(dir) && self.media.update(cx, |m, _| m.media_allowed(dir))
+        // An archive opened as a folder reads its items out of the archive file: where that file
+        // is decides, as it does for a folder.
+        let dir = archive_or(dir);
+        !arke_core::remote::is_remote(&dir) && self.media.update(cx, |m, _| m.media_allowed(&dir))
     }
 
     /// Whether items in `dir` may be read for thumbnails and exe icons: yes on local disks, on
@@ -1697,13 +1700,17 @@ impl Explorer {
     /// locations only if the setting is on. Folder sizes ignore this and are never computed on
     /// network locations.
     pub(super) fn media_ok(&self, dir: &Path, cx: &mut Context<Self>) -> bool {
+        // An archive opened as a folder: reading an item costs a decompression out of the archive
+        // file, not a download, so pictures, PDFs and videos in it get their thumbnails as in any
+        // folder — and, as for a folder, where the file is decides whether they are read.
+        let dir = archive_or(dir);
         // Thumbnails and file icons would download every file from the server.
-        if arke_core::remote::is_remote(dir) {
+        if arke_core::remote::is_remote(&dir) {
             return false;
         }
         let network = self.display.network_thumbnails;
         self.media.update(cx, |m, _| {
-            m.media_allowed(dir) || (network && m.known_remote(dir))
+            m.media_allowed(&dir) || (network && m.known_remote(&dir))
         })
     }
 
@@ -1748,4 +1755,11 @@ impl Drop for Explorer {
 /// and separators, remote URLs exactly (a server may tell `Docs` from `docs`).
 pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     arke_core::path::same(a, b)
+}
+
+/// The archive file `dir` is inside, when it is inside one (`arke_core::archive_vfs`), else `dir`
+/// itself: what is read for an archive's items comes out of that file, so its own place decides
+/// what a folder's place decides.
+fn archive_or(dir: &Path) -> PathBuf {
+    arke_core::archive_vfs::archive_of(dir).unwrap_or_else(|| dir.to_path_buf())
 }

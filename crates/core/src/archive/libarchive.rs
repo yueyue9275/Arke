@@ -431,10 +431,48 @@ pub(super) fn list(
             path: display_name(&header.name, decode_legacy),
             size: if is_dir { 0 } else { header.size },
             is_dir,
+            modified: header.modified,
         };
         listing.push(item, max);
     }
     Ok(listing)
+}
+
+/// Reads one entry: libarchive entries come one after another, so those before it are decoded
+/// and skipped on the way.
+pub(super) fn read_entry(
+    api: &'static Api,
+    kind: ArchiveKind,
+    archive: &Path,
+    entry: &str,
+    max: u64,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<Vec<u8>, ArchiveError> {
+    let mut reader = Reader::open(api, kind, &volumes_for(kind, archive), decode_legacy)?;
+    while let Some(header) = reader.next(kind)? {
+        if header.kind == EntryType::Other {
+            continue;
+        }
+        if super::entry_name(&header.name, decode_legacy).as_deref() != Some(entry) {
+            continue;
+        }
+        if header.kind != EntryType::File {
+            return Err(super::entry_is_dir(entry));
+        }
+        if header.encrypted {
+            return Err(ArchiveError::Encrypted);
+        }
+        let mut out = Vec::new();
+        (&mut reader)
+            .take(max)
+            .read_to_end(&mut out)
+            .map_err(|source| ArchiveError::Read {
+                path: std::path::PathBuf::from(entry),
+                source,
+            })?;
+        return Ok(out);
+    }
+    Err(super::entry_missing(entry))
 }
 
 /// Extracts with the shared rules; progress is compressed bytes read out of all volumes.

@@ -3904,3 +3904,16 @@ elevate.polkit_message:
   fr: "Arke a besoin de l'autorisation d'administrateur pour modifier des fichiers que seul un administrateur peut modifier"
   ko: "관리자만 변경할 수 있는 파일을 변경하려면 Arke에 관리자 권한이 필요합니다"
   th: "Arke ต้องใช้สิทธิ์ผู้ดูแลระบบเพื่อเปลี่ยนแปลงไฟล์ที่มีเพียงผู้ดูแลระบบเท่านั้นที่เปลี่ยนแปลงได้"
+
+ops.archive_read_only:
+  en: "Archives open as read-only folders; change them outside Arke"
+  zh-TW: "壓縮檔以唯讀資料夾開啟；請先在 Arke 外修改"
+  zh-CN: "压缩包以只读文件夹打开；请先在 Arke 外修改"
+  de: "Archive werden als schreibgeschützte Ordner geöffnet; ändern Sie sie außerhalb von Arke"
+  es: "Los archivos comprimidos se abren como carpetas de solo lectura; cámbielos fuera de Arke"
+  pt-BR: "Arquivos compactados são abertos como pastas somente leitura; altere-os fora do Arke"
+  ja: "アーカイブは読み取り専用のフォルダーとして開きます。変更は Arke の外で行ってください"
+  ru: "Архивы открываются как папки только для чтения; измените их вне Arke"
+  fr: "Les archives s'ouvrent en dossiers en lecture seule ; modifiez-les en dehors d'Arke"
+  ko: "압축 파일은 읽기 전용 폴더로 열립니다. Arke 밖에서 수정하세요"
+  th: "ไฟล์บีบอัดจะเปิดเป็นโฟลเดอร์แบบอ่านอย่างเดียว กรุณาแก้ไขนอก Arke"

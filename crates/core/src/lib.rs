@@ -97,6 +97,7 @@ pub use arke_formats::{
 };
 
 pub mod archive;
+pub mod archive_vfs;
 pub mod collate;
 pub mod compare;
 pub mod content;

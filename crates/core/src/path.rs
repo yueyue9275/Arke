@@ -14,6 +14,17 @@ pub fn resolve_input(current: &Path, input: &str) -> Option<PathBuf> {
     if let Some(url) = crate::remote::RemoteUrl::parse_input(trimmed) {
         return Some(url.to_path());
     }
+    // A typed archive location (`archive://C:/x/a.zip::docs`) goes there as it is.
+    if let Some(ap) = crate::archive_vfs::ArchivePath::parse(Path::new(trimmed)) {
+        return Some(ap.to_path());
+    }
+    // Relative input inside an archive folder stays in that archive; a local absolute path goes
+    // to that local location (as in remote folders below).
+    if let Some(here) = crate::archive_vfs::ArchivePath::parse(current)
+        && !is_local_absolute(trimmed)
+    {
+        return crate::archive_vfs::ArchivePath::parse(&here.join(trimmed)).map(|ap| ap.to_path());
+    }
     // Relative input inside a remote folder stays on that server; a local absolute path
     // (`C:\Windows`, `D:\`, `\\server\share`, `\\?\C:\x`) goes to that local location (#1343).
     if let Some(here) = crate::remote::RemoteUrl::from_path(current)
@@ -61,6 +72,9 @@ pub fn normalize(path: &Path) -> PathBuf {
     if let Some(url) = crate::remote::RemoteUrl::from_path(path) {
         return url.to_path();
     }
+    if let Some(ap) = crate::archive_vfs::ArchivePath::parse(path) {
+        return ap.to_path();
+    }
     // `\\server` has no prefix in `std::path`, so rebuilding it from components would drop a
     // backslash.
     if let Some(server) = crate::net::bare_server(path) {
@@ -88,6 +102,9 @@ pub fn parent(path: &Path) -> Option<PathBuf> {
     if let Some(url) = crate::remote::RemoteUrl::from_path(path) {
         return url.parent().map(|u| u.to_path());
     }
+    if let Some(ap) = crate::archive_vfs::ArchivePath::parse(path) {
+        return ap.parent();
+    }
     if crate::net::bare_server(path).is_some() {
         return None;
     }
@@ -110,6 +127,9 @@ pub fn parent(path: &Path) -> Option<PathBuf> {
 /// Name of the item in its parent folder: the last component, or the share name of a UNC share
 /// root (`\\server\docs` -> `docs`, which is what its server lists). `None` for drive roots.
 pub fn leaf_name(path: &Path) -> Option<String> {
+    if let Some(ap) = crate::archive_vfs::ArchivePath::parse(path) {
+        return ap.leaf_name();
+    }
     if let Some(name) = path.file_name() {
         return Some(name.to_string_lossy().into_owned());
     }
@@ -138,6 +158,9 @@ pub fn unquote(input: &str) -> &str {
 pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
     if let Some(url) = crate::remote::RemoteUrl::from_path(path) {
         return url.breadcrumbs();
+    }
+    if let Some(ap) = crate::archive_vfs::ArchivePath::parse(path) {
+        return ap.breadcrumbs();
     }
     if let Some(server) = crate::net::bare_server(path) {
         return vec![(server.to_string(), normalize(path))];
@@ -365,6 +388,14 @@ pub fn key(path: &Path) -> String {
             .to_string_lossy()
             .into_owned();
     }
+    if let Some(ap) = crate::archive_vfs::ArchivePath::parse(path) {
+        let canonical = ap.to_path().to_string_lossy().into_owned();
+        return if cfg!(windows) {
+            canonical.to_lowercase()
+        } else {
+            canonical
+        };
+    }
     local_key(&path.to_string_lossy())
 }
 
@@ -425,6 +456,13 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 pub fn key_within(inner: &str, outer: &str) -> bool {
     if outer.is_empty() {
         return false;
+    }
+    // Archive keys are canonical `/` paths; the archive root key ends with `::` and its
+    // entries continue right after it (`...zip::dir/file`).
+    if crate::archive_vfs::is_archive(Path::new(outer)) {
+        return inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| outer.ends_with("::") || rest.is_empty() || rest.starts_with('/'));
     }
     let sep = if crate::remote::is_remote(Path::new(outer)) {
         '/'

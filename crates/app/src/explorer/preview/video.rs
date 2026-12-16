@@ -200,6 +200,9 @@ fn plays(path: &Path, entry: &Entry) -> bool {
         && !entry.is_cloud_placeholder()
         && entry.size > 0
         && !arke_core::remote::is_remote(path)
+        // A video inside an archive would have to be copied out before the player opens it, which
+        // can't happen on the way to the frame: it shows its frame and details instead.
+        && !arke_core::archive_vfs::is_archive(path)
 }
 
 /// `seconds` as the time Quick Look's details show lengths in.

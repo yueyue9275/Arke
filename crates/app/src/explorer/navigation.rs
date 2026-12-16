@@ -49,6 +49,12 @@ impl Explorer {
             .is_some_and(arke_core::remote::is_remote)
     }
 
+    /// The folder shown is inside an archive, browsed as read-only folders (#515).
+    pub(crate) fn on_archive(&self) -> bool {
+        self.display_path()
+            .is_some_and(arke_core::archive_vfs::is_archive)
+    }
+
     /// Tab title: the folder's ([`Self::folder_title`]), or "Search results in …" while search
     /// results show in its place, as File Explorer names a search tab (#562).
     pub(crate) fn tab_title(&self) -> SharedString {
@@ -265,7 +271,10 @@ impl Explorer {
     /// soon as the answer is in (#470). Other folders cost nothing, and other drives a thread
     /// that returns after one drive-type query; the listing itself never waits for it.
     fn probe_disc(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if path.parent().is_some() || arke_core::remote::is_remote(path) {
+        if path.parent().is_some()
+            || arke_core::remote::is_remote(path)
+            || arke_core::archive_vfs::is_archive(path)
+        {
             return;
         }
         let shell = Arc::clone(&self.services.shell);
@@ -934,14 +943,8 @@ fn is_drive_root(path: &Path) -> bool {
 /// Tab title for a path: its last component, the share name of a UNC root
 /// (`\\wsl.localhost\Ubuntu` -> `Ubuntu`), or the whole path for drive roots.
 fn tab_title_for(path: &Path) -> String {
-    if let Some(name) = path.file_name() {
-        return name.to_string_lossy().into_owned();
-    }
-    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
-        && let std::path::Prefix::UNC(_, share) | std::path::Prefix::VerbatimUNC(_, share) =
-            prefix.kind()
-    {
-        return share.to_string_lossy().into_owned();
+    if let Some(name) = arke_core::path::leaf_name(path) {
+        return name;
     }
     path.display().to_string()
 }

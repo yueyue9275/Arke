@@ -126,14 +126,20 @@ pub(super) fn page_serves(have: (u32, u32), image: (u32, u32), want: (u32, u32))
     close_enough(have, want) || super::pdf_pane::fills(image, want)
 }
 
-/// Render a PDF page on a background thread.
+/// Render a PDF page on a background thread. A PDF inside an archive is rendered from a copy of it
+/// in the cache folder: the renderer opens a file, and an entry inside an archive is not one.
 pub(super) fn load_pdf(
+    fs: &dyn Fs,
     shell: &dyn Shell,
     path: &Path,
     page: u32,
     target: (u32, u32),
 ) -> PreviewData {
-    match shell.render_pdf(path, page, target) {
+    let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+    let Some(file) = crate::archive_local::preview_path(fs, &decode, path) else {
+        return PreviewData::Unreadable(t!("preview.pdf_unreadable").into_owned());
+    };
+    match shell.render_pdf(&file, page, target) {
         Ok(render) => {
             let (width, height, pages) = (render.image.width, render.image.height, render.pages);
             crate::media::to_render_image(render.image).map_or_else(
@@ -156,6 +162,32 @@ pub(super) fn load_pdf(
         }
     }
 }
+
+/// The picture the shell makes of a file Arke shows from a copy of it — a HEIC, a video's frame, an
+/// audio file's cover art — at `side` pixels: `None` on screen when neither the file nor a copy of
+/// it out of an archive could be had.
+fn shell_picture(fs: &dyn Fs, shell: &dyn Shell, path: &Path, side: u32) -> PreviewData {
+    let Some(file) = real_file(fs, shell, path) else {
+        return PreviewData::Nothing;
+    };
+    shell
+        .video_thumbnail(&file, side)
+        .ok()
+        .flatten()
+        .map_or(PreviewData::Nothing, picture_data)
+}
+
+/// The file the shell is handed for `path`: the file itself, or an entry's copy out of the archive
+/// it is in ([`crate::archive_local`]). `None` when there is no such file (an archive's own folder,
+/// an entry too big to copy out).
+fn real_file(fs: &dyn Fs, shell: &dyn Shell, path: &Path) -> Option<PathBuf> {
+    let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+    crate::archive_local::preview_path(fs, &decode, path)
+}
+
+/// Largest text file inside an archive read past its head as it is scrolled: a batch read of one
+/// decompresses the entry again, so only a small one is worth it.
+pub(super) const ARCHIVE_TEXT_PAGED: u64 = 4 << 20;
 
 /// Markdown by extension.
 pub(super) fn is_markdown(path: &Path) -> bool {
@@ -495,8 +527,10 @@ pub(super) const MEDIA_DETAILS_MAX: usize = 512;
 
 /// A video's or audio file's details (#574), from the shell (Windows: the property system, in the
 /// thumbnail host), cached like the pictures. `None` for other files, files that aren't here
-/// (cloud placeholders, servers) and files the system knows nothing about. Background thread.
+/// (cloud placeholders, servers) and files the system knows nothing about. A file inside an archive
+/// is read from a copy of it in the cache folder. Background thread.
 pub(super) fn media_details_of(
+    fs: &dyn Fs,
     shell: &dyn Shell,
     path: &Path,
     entry: &Entry,
@@ -515,7 +549,8 @@ pub(super) fn media_details_of(
         return known;
     }
     // The host couldn't be asked: nothing is remembered, so the next look asks again.
-    let read = shell.media_details(path).ok()?;
+    let file = real_file(fs, shell, path)?;
+    let read = shell.media_details(&file).ok()?;
     let mut known = MEDIA_DETAILS.lock();
     if known.len() >= MEDIA_DETAILS_MAX {
         known.clear();
@@ -535,11 +570,14 @@ fn load_archive(
 ) -> PreviewData {
     let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
     let remote = arke_core::remote::is_remote(path);
+    // An archive inside an archive: only kinds read through `Fs` (below) can be listed from
+    // its bytes; ones Windows' libarchive opens by path aren't there to open.
+    let nested = arke_core::archive_vfs::is_archive(path);
     if archive.needs_path() || entry.name.ends_with(".001") {
         // RAR and compressed tars are read by Windows' libarchive, which opens the file (and any
         // further volumes) itself rather than through `Fs`, and a split set (`x.7z.001`) is
         // several files, so neither can be read from a server.
-        if remote {
+        if remote || nested {
             return PreviewData::Nothing;
         }
         return archive_preview(arke_core::archive::list_path(
@@ -555,7 +593,7 @@ fn load_archive(
     let listing = arke_core::archive::list(archive, reader, ARCHIVE_ITEMS, &decode);
     // A zip that spans disks isn't readable from this one file: read it from the disk.
     archive_preview(match listing {
-        Err(arke_core::archive::ArchiveError::NotZip { .. }) if !remote => {
+        Err(arke_core::archive::ArchiveError::NotZip { .. }) if !remote && !nested => {
             arke_core::archive::list_path(archive, path, ARCHIVE_ITEMS, &decode)
         }
         listing => listing,
@@ -609,11 +647,9 @@ pub(super) fn load(
         // A picture Arke has no decoder for (HEIC): the picture Windows' provider for it makes
         // (#1392), at the preview's size, in the thumbnail host. It has no pixel size of its own to
         // show ([`shows_pixel_size`]); with no provider there is none and the preview is empty.
-        FileKind::Image if arke_core::filetype::can_shell_image_thumbnail(entry) => shell
-            .video_thumbnail(path, IMAGE_SIDE)
-            .ok()
-            .flatten()
-            .map_or(PreviewData::Nothing, picture_data),
+        FileKind::Image if arke_core::filetype::can_shell_image_thumbnail(entry) => {
+            shell_picture(fs, shell, path, IMAGE_SIDE)
+        }
         FileKind::Image if size <= arke_core::filetype::MAX_THUMBNAIL_SOURCE => {
             let Ok(bytes) = fs.read(path, arke_core::filetype::MAX_THUMBNAIL_SOURCE) else {
                 return PreviewData::Nothing;
@@ -621,15 +657,13 @@ pub(super) fn load(
             arke_core::thumbs::decode_photo(&bytes, IMAGE_SIDE)
                 .map_or(PreviewData::Nothing, photo_data)
         }
-        FileKind::Pdf => load_pdf(shell, path, 0, pdf_target),
+        FileKind::Pdf => load_pdf(fs, shell, path, 0, pdf_target),
         // A frame, or an audio file's cover art, as in the icons view (made by Windows in the
         // thumbnail host). The picture's size is not the file's, so no dimensions are shown for
         // it ([`shows_pixel_size`]).
-        FileKind::Video | FileKind::Audio if size > 0 && !entry.is_cloud_placeholder() => shell
-            .video_thumbnail(path, IMAGE_SIDE)
-            .ok()
-            .flatten()
-            .map_or(PreviewData::Nothing, picture_data),
+        FileKind::Video | FileKind::Audio if size > 0 && !entry.is_cloud_placeholder() => {
+            shell_picture(fs, shell, path, IMAGE_SIDE)
+        }
         FileKind::Text | FileKind::Code => {
             let Ok(bytes) = fs.read_head(path, TEXT_HEAD) else {
                 return PreviewData::Nothing;
@@ -656,10 +690,12 @@ pub(super) fn load(
             let marks = lang.map_or_default(|lang| arke_core::highlight::highlight(&text, lang));
             // A local file may go on past its head: the rest is read as it is scrolled to. A
             // file on a server or a network share is read only this far, as before: indexing
-            // would read all of it over the network.
+            // would read all of it over the network. A big file inside an archive, too: each
+            // batch read would decompress it again.
             let more = bytes.len() as u64 >= TEXT_HEAD
                 && !arke_core::remote::is_remote(path)
-                && !arke_core::fs::is_network_path(path);
+                && !arke_core::fs::is_network_path(path)
+                && (!arke_core::archive_vfs::is_archive(path) || size <= ARCHIVE_TEXT_PAGED);
             PreviewData::Text(TextHead {
                 lines: split_lines(&text, &marks),
                 encoding,
@@ -902,7 +938,8 @@ impl PreviewPane {
                     }
                 }
                 // A video's or audio file's details after its picture, which shows first.
-                if let Some(details) = media_details_of(shell.as_ref(), &path, &target) {
+                if let Some(details) = media_details_of(fs.as_ref(), shell.as_ref(), &path, &target)
+                {
                     let _ = tx.send(AppEvent::PreviewMedia {
                         generation,
                         details,
@@ -1228,10 +1265,11 @@ impl PreviewPane {
         }
         view.pending = Some((page, target));
         let path = preview.path.clone();
+        let fs = Arc::clone(&self.services.fs);
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
         spawn_thread("pdf-page", move || {
-            let data = load_pdf(shell.as_ref(), &path, page, target);
+            let data = load_pdf(fs.as_ref(), shell.as_ref(), &path, page, target);
             let _ = tx.send(AppEvent::Preview { generation, data });
         });
         cx.notify();

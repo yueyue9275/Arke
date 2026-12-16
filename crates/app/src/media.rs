@@ -897,8 +897,10 @@ fn folder_pictures(
         let photo = thumb_cache().load(&key, || {
             if arke_core::folder_pictures::is_video(&entry) {
                 // None when the host can't be asked or Windows has no frame: the next one is
-                // taken instead.
-                return shell.video_thumbnail(&path, px.max(1)).ok().flatten();
+                // taken instead. A folder inside an archive hands it a copy of the video.
+                let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+                let file = crate::archive_local::thumbnail_path(fs, &decode, &path)?;
+                return shell.video_thumbnail(&file, px.max(1)).ok().flatten();
             }
             let turn = turns.turn(&path);
             picture_thumbnail(fs, &path, px.max(1), turn.as_deref())
@@ -1209,6 +1211,10 @@ fn video_loader(
     let failed: Arc<parking_lot::Mutex<HashSet<ThumbKey>>> = Arc::default();
     Loader::new("video-thumbnail", 1, move |key: &MediaKey| {
         let thumb_key = key.thumb_key();
+        let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+        // A video, an Office document or a picture inside an archive is drawn by the host from a
+        // copy of it in the cache folder.
+        let file = crate::archive_local::thumbnail_path(fs.as_ref(), &decode, &key.path);
         let thumb = if failed.lock().contains(&thumb_key) {
             None
         } else if (is_ts_path(&key.path) || is_mod_path(&key.path))
@@ -1216,6 +1222,10 @@ fn video_loader(
         {
             // TypeScript, not a recording, or a `.mod` that isn't a video (a Go module file, any
             // text): Windows isn't asked.
+            failed.lock().insert(thumb_key);
+            None
+        } else if file.is_none() {
+            // No file of its own to hand the host (an entry too big to copy out).
             failed.lock().insert(thumb_key);
             None
         } else {
@@ -1228,7 +1238,7 @@ fn video_loader(
                 #[cfg(not(windows))]
                 let _turn = turn.as_ref().map(|turn| turn.lock());
                 shell
-                    .video_thumbnail(&key.path, key.px.max(1))
+                    .video_thumbnail(&file?, key.px.max(1))
                     .unwrap_or_else(|_| {
                         unavailable = true;
                         None
@@ -1377,7 +1387,16 @@ impl MediaStore {
                             &key.path,
                             icon_request_px(key.px),
                         ),
-                        None => shell.file_icon(&key.path, icon_request_px(key.px)),
+                        // A file's own icon (an `.exe`, an `.ico`) inside an archive is read from
+                        // a copy of it in the cache folder.
+                        None => {
+                            let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+                            crate::archive_local::thumbnail_path(fs.as_ref(), &decode, &key.path)
+                                .map_or_else(
+                                    || None,
+                                    |file| shell.file_icon(&file, icon_request_px(key.px)),
+                                )
+                        }
                     },
                 }
                 .and_then(|icon| fit_icon(icon, key.px));
@@ -1387,6 +1406,7 @@ impl MediaStore {
         let videos = video_loader(&services, &tx, &turns);
         let clouds = cloud::loader(&services, &tx);
         let pdfs = {
+            let fs = Arc::clone(&services.fs);
             let shell = Arc::clone(&services.shell);
             #[cfg(not(windows))]
             let turns = Arc::clone(&turns);
@@ -1397,6 +1417,16 @@ impl MediaStore {
             // can't be asked at all says nothing about the file, so nothing is remembered.
             Loader::new("pdf-thumbnail", 2, move |key: &MediaKey| {
                 let mut unavailable = false;
+                let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+                // A PDF inside an archive is rendered from a copy of it in the cache folder.
+                let Some(file) =
+                    crate::archive_local::thumbnail_path(fs.as_ref(), &decode, &key.path)
+                else {
+                    // No file of its own to hand the renderer (an entry too big to copy out):
+                    // it keeps its type's icon.
+                    let _ = tx.send(MediaEvent::Loaded(key.clone(), None));
+                    return;
+                };
                 let thumb = thumb_cache().load(&key.thumb_key(), || {
                     // As a video's: a thumbnailer or poppler reads the file, in its disk's turn.
                     #[cfg(not(windows))]
@@ -1404,7 +1434,7 @@ impl MediaStore {
                     #[cfg(not(windows))]
                     let _turn = turn.as_ref().map(|turn| turn.lock());
                     shell
-                        .pdf_thumbnail(&key.path, key.px.max(1))
+                        .pdf_thumbnail(&file, key.px.max(1))
                         .unwrap_or_else(|_| {
                             unavailable = true;
                             None

@@ -62,10 +62,65 @@ pub(super) fn list(
             path: display_name(entry.name.as_bytes(), decode_legacy),
             size: if entry.is_directory { 0 } else { entry.size },
             is_dir: entry.is_directory,
+            modified: entry
+                .has_last_modified_date
+                .then(|| dates::from_filetime(entry.last_modified_date.into()))
+                .flatten(),
         };
         listing.push(item, max);
     }
     Ok(listing)
+}
+
+/// Reads one entry: a 7z is a solid stream, so everything before the entry is decoded and
+/// dropped on the way.
+pub(super) fn read_entry(
+    archive: &Path,
+    entry: &str,
+    password: Option<&str>,
+    max: u64,
+    decode_legacy: &dyn Fn(&[u8]) -> String,
+) -> Result<Vec<u8>, ArchiveError> {
+    let file = fs::File::open(archive).map_err(|source| ArchiveError::Open {
+        path: archive.to_path_buf(),
+        source,
+    })?;
+    let source = super::split::Source::open(file, archive, super::ArchiveKind::SevenZip)?;
+    let given = password.is_some();
+    let password = password.map_or_else(Password::empty, Password::from);
+    let mut file = BufReader::new(source);
+    let header = Archive::read(&mut file, &password).map_err(|e| map_error(e, false, given))?;
+    let encrypted = (0..header.files.len()).any(|i| header.is_file_encrypted(i));
+    if encrypted && !given {
+        return Err(ArchiveError::Encrypted);
+    }
+    let mut reader = ArchiveReader::from_archive(header, &mut file, password);
+    let mut found: Option<Vec<u8>> = None;
+    let mut failure: Option<ArchiveError> = None;
+    let result = reader.for_each_entries_with_decision(|item, mut data| {
+        if super::entry_name(item.name.as_bytes(), decode_legacy).as_deref() != Some(entry) {
+            return Ok(EntryDecision::Continue);
+        }
+        if item.is_directory {
+            failure = Some(super::entry_is_dir(entry));
+            return Ok(EntryDecision::Stop);
+        }
+        let mut out = Vec::new();
+        if let Err(source) = (&mut data).take(max).read_to_end(&mut out) {
+            failure = Some(ArchiveError::Read {
+                path: std::path::PathBuf::from(entry),
+                source,
+            });
+            return Ok(EntryDecision::Stop);
+        }
+        found = Some(out);
+        Ok(EntryDecision::Stop)
+    });
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    result.map_err(|e| map_error(e, true, given))?;
+    found.ok_or_else(|| super::entry_missing(entry))
 }
 
 /// Extracts a 7z with the shared rules (safe paths, never overwrite, links skipped).

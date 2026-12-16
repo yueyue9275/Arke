@@ -773,9 +773,21 @@ impl Explorer {
         }
         if is_dir {
             self.navigate(path, NavKind::New, cx);
+        } else if let Some(root) = Self::archive_root_in(&path) {
+            // An archive opens as read-only folders of its own (#515).
+            self.navigate(root, NavKind::New, cx);
         } else {
             self.open_file(path, cx);
         }
+    }
+
+    /// The archive folder an archive file opens as: a local archive of a kind Arke can list. A
+    /// file inside an archive isn't one, and archives on servers stay plain files.
+    pub(crate) fn archive_root_in(path: &Path) -> Option<PathBuf> {
+        if arke_core::remote::is_remote(path) {
+            return None;
+        }
+        arke_core::archive_vfs::root_of(path)
     }
 
     /// Opens with the default app, in this view's sort order (Photos steps through the folder in
@@ -794,6 +806,10 @@ impl Explorer {
     }
 
     fn open_file_sorted(&self, path: PathBuf, sort: Option<arke_core::SortSpec>, cx: &mut App) {
+        if let Some(ap) = arke_core::archive_vfs::ArchivePath::parse(&path) {
+            self.open_archived_file(ap, sort);
+            return;
+        }
         // Opened files rank first among same-name results in "This PC" search.
         crate::search_history::SearchHistory::record(&path, false, cx);
         let shell = Arc::clone(&self.services.shell);
@@ -822,6 +838,32 @@ impl Explorer {
             }
             if let Err(error) = shell.open(&path, sort) {
                 let _ = tx.send(AppEvent::OpenFailed { path, error });
+            }
+        });
+    }
+
+    /// Opens a file inside an archive: no program can open a file that has no place of its own on
+    /// disk, so it is extracted first to a private folder under the temp folder, and that copy is
+    /// handed to Windows (the way a file on a server is downloaded before it opens).
+    fn open_archived_file(
+        &self,
+        ap: arke_core::archive_vfs::ArchivePath,
+        sort: Option<arke_core::SortSpec>,
+    ) {
+        let shell = Arc::clone(&self.services.shell);
+        let fs = Arc::clone(&self.services.fs);
+        let tx = self.events_tx.clone();
+        spawn_thread("archive-open", move || {
+            let decode = |bytes: &[u8]| shell.decode_ansi(bytes);
+            match crate::archive_local::copy_out(fs.as_ref(), &decode, &ap) {
+                Ok(file) => {
+                    if let Err(error) = shell.open(&file, sort) {
+                        let _ = tx.send(AppEvent::OpenFailed { path: file, error });
+                    }
+                }
+                Err(message) => {
+                    let _ = tx.send(AppEvent::Notice(Err(message)));
+                }
             }
         });
     }

@@ -309,8 +309,14 @@ impl Explorer {
             || self.on_remote(),
             |(p, _)| arke_core::remote::is_remote(p),
         );
+        let on_archive = targets.first().map_or_else(
+            || self.on_archive(),
+            |(p, _)| arke_core::archive_vfs::is_archive(p),
+        );
         let mut entries = if on_server {
             remote_menu(entries)
+        } else if on_archive {
+            archive_menu(entries)
         } else {
             self.without_empty_more_options(entries, &targets)
         };
@@ -335,7 +341,7 @@ impl Explorer {
         // only then (#272).
         menu.extended = extended;
         // A server's "New" has Arke's own rows only, and keeps them.
-        menu.new_list = new_list.filter(|_| !on_server);
+        menu.new_list = new_list.filter(|_| !on_server && !on_archive);
         self.add_windows_menu(&mut menu, cx);
         menu
     }
@@ -1322,6 +1328,53 @@ pub(crate) fn remote_menu(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
         })
         .collect();
     hide_entries(kept, &[])
+}
+
+/// Commands that change what is in a folder; inside an archive, which is browsed read-only
+/// (#515), they are absent.
+const fn archive_read_only(command: &MenuCommand) -> bool {
+    use MenuCommand as C;
+    matches!(
+        command,
+        C::Cut
+            | C::Paste
+            | C::Rename
+            | C::Delete
+            | C::DeleteForever
+            | C::NewFolder
+            | C::NewTextFile
+            | C::NewFolderIn
+            | C::NewFileIn
+            | C::MoveToNewFolder
+            | C::CopyToPeer
+            | C::MoveToPeer
+            | C::Undo
+            | C::Redo
+            | C::DropMove
+            | C::DropCopy
+            | C::DropShortcut
+            | C::DropRecycle
+            | C::DropDelete
+    )
+}
+
+/// The menu inside an archive: without what needs a real file (as on a server) and without what
+/// would change the archive, which is browsed read-only.
+pub(crate) fn archive_menu(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let kept = entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            match &mut entry {
+                MenuEntry::Item(item) if archive_read_only(&item.command) => return None,
+                MenuEntry::Submenu { children, .. } => {
+                    *children = archive_menu(std::mem::take(children));
+                }
+                MenuEntry::Item(_) | MenuEntry::Actions(_) | MenuEntry::Separator => {}
+            }
+            Some(entry)
+        })
+        .collect();
+    remote_menu(kept)
 }
 
 /// `entries` as Settings › Context menu has them: in the order dragged to there (#263; as built
